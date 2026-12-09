@@ -1,0 +1,120 @@
+{
+  "sensor_offset_baseline": 100000.0,
+  "sheets": [
+    {
+      "sheet_id": "NORTH-S1",
+      "hall": "North Hall",
+      "sheet_length_ft": "１５０",
+      "curl_bucket": "swing_fast",
+      "pebble_density_grade": "crisp_fresh",
+      "ice_surface_c": -5.5,
+      "humidity_pct": 43.2,
+      "hog_to_hog_sec": 15.4,
+      "curl_feet": 4.7,
+      "frost_index": 0.09,
+      "pebble_age_min": 22.0,
+      "constant_calib_offset": 100000.0,
+      "prior_rating": 1.35,
+      "scrape_windows": [
+        {"window_id": "mw-touch-end", "start": "2026-12-06T04:00:00Z", "end": "2026-12-06T06:00:00Z", "task": "morning_scrape"}
+      ]
+    },
+    {
+      "sheet_id": "NORTH-S2",
+      "hall": "North Hall",
+      "sheet_length_ft": 150.0,
+      "curl_bucket": "swing_fast",
+      "pebble_density_grade": "fine",
+      "ice_surface_c": -5.3,
+      "humidity_pct": 44.5,
+      "hog_to_hog_sec": 15.2,
+      "curl_feet": 4.5,
+      "frost_index": 0.13,
+      "pebble_age_min": 38.0,
+      "constant_calib_offset": 100000.0,
+      "prior_rating": 1.25,
+      "scrape_windows": [
+        {"window_id": "mw-overlap-a", "start": "2026-12-06T16:15:00+08:00", "end": "2026-12-06T17:15:00+08:00", "task": "scrape"},
+        {"window_id": "mw-overlap-b", "start": "2026-12-06T08:45:00Z", "end": "2026-12-06T09:30:00Z", "task": "repebble"}
+      ]
+    },
+    {
+      "sheet_id": "SOUTH-S7-FAULT",
+      "hall": "South Hall",
+      "sheet_length_ft": 150.0,
+      "curl_bucket": "swing_fast",
+      "pebble_density_grade": "crisp_fresh",
+      "ice_surface_c": 6.5,
+      "humidity_pct": 89.0,
+      "hog_to_hog_sec": 10.2,
+      "curl_feet": 0.4,
+      "frost_index": 0.98,
+      "pebble_age_min": 420.0,
+      "constant_calib_offset": 100000.0,
+      "prior_rating": 2.80,
+      "scrape_windows": []
+    },
+    {
+      "sheet_id": "SOUTH-S5",
+      "hall": "South Hall",
+      "sheet_length_ft": 148.0,
+      "curl_bucket": "balanced_med",
+      "pebble_density_grade": "crisp_fresh",
+      "ice_surface_c": -5.1,
+      "humidity_pct": 45.8,
+      "hog_to_hog_sec": 14.8,
+      "curl_feet": 3.8,
+      "frost_index": 0.15,
+      "pebble_age_min": 28.0,
+      "constant_calib_offset": 100000.0,
+      "prior_rating": 1.08,
+      "scrape_windows": []
+    },
+    {
+      "sheet_id": "NORTH-S4",
+      "hall": "North Hall",
+      "sheet_length_ft": 148.0,
+      "curl_bucket": "straight_fast",
+      "pebble_density_grade": "fine",
+      "ice_surface_c": -5.4,
+      "humidity_pct": 44.0,
+      "hog_to_hog_sec": 15.3,
+      "curl_feet": 2.9,
+      "frost_index": 0.11,
+      "pebble_age_min": 30.0,
+      "constant_calib_offset": 100000.0,
+      "prior_rating": 1.18,
+      "scrape_windows": []
+    },
+    {
+      "sheet_id": "SOUTH-S6",
+      "hall": "South Hall",
+      "sheet_length_ft": 146.0,
+      "curl_bucket": "heavy_drag",
+      "pebble_density_grade": "coarse",
+      "ice_surface_c": -4.6,
+      "humidity_pct": 51.0,
+      "hog_to_hog_sec": 14.2,
+      "curl_feet": 3.0,
+      "frost_index": 0.28,
+      "pebble_age_min": 96.0,
+      "constant_calib_offset": 100000.0,
+      "prior_rating": 0.85,
+      "scrape_windows": []
+    },
+    {
+      "sheet_id": "CORRUPT-NAN",
+      "hall": "South Hall",
+      "sheet_length_ft": "bad-len",
+      "curl_bucket": "balanced_med",
+      "pebble_density_grade": "fine",
+      "ice_surface_c": "NaN",
+      "humidity_pct": 45.0,
+      "hog_to_hog_sec": 14.8,
+      "curl_feet": 3.5,
+      "frost_index": 0.2,
+      "pebble_age_min": 40.0,
+      "scrape_windows": []
+    }
+  ]
+}

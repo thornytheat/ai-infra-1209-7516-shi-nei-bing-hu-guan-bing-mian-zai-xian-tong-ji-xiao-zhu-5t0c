@@ -1,0 +1,16 @@
+services:
+  curling-sheet-rank:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "20016:8000"
+    environment:
+      CURLING_HOST: "0.0.0.0"
+      CURLING_PORT: "8000"
+      CURLING_DB_PATH: "/tmp/curling_sheet_rank/rink_state.sqlite"
+      CURLING_EXPORT_DIR: "/tmp/curling_sheet_rank/exports"
+      CURLING_POLICY_PATH: "/app/configs/rink_policy.json"
+      CURLING_SEED_PATH: "/app/configs/ice_sheets_seed.json"
+    read_only: false
+    restart: unless-stopped

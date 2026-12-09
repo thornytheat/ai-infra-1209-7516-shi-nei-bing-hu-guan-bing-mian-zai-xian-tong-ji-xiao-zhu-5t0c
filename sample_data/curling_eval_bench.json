@@ -1,0 +1,37 @@
+{
+  "k": 4,
+  "queries": [
+    {
+      "query_id": "q-club-evening",
+      "predicted_ids": ["NORTH-S1", "SOUTH-S5", "NORTH-S4", "SOUTH-S6"],
+      "predicted_buckets": ["swing_fast", "balanced_med", "straight_fast", "heavy_drag"],
+      "relevant_ids": ["NORTH-S1", "NORTH-S4", "SOUTH-S8"],
+      "calibrated_probs": [0.42, 0.26, 0.21, 0.11],
+      "binary_labels": [1, 0, 1, 0]
+    },
+    {
+      "query_id": "q-empty-rel",
+      "predicted_ids": ["NORTH-S2", "SOUTH-S5"],
+      "predicted_buckets": ["swing_fast", "balanced_med"],
+      "relevant_ids": [],
+      "calibrated_probs": [0.55, 0.45],
+      "binary_labels": [0, 0]
+    },
+    {
+      "query_id": "q-empty-pred",
+      "predicted_ids": [],
+      "predicted_buckets": [],
+      "relevant_ids": ["NORTH-S1"],
+      "calibrated_probs": [],
+      "binary_labels": []
+    },
+    {
+      "query_id": "q-all-negative",
+      "predicted_ids": ["PRACTICE-S9", "SOUTH-S6"],
+      "predicted_buckets": ["heavy_drag", "heavy_drag"],
+      "relevant_ids": ["NORTH-S1", "SOUTH-S7"],
+      "calibrated_probs": [0.18, 0.12],
+      "binary_labels": [0, 0]
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "policy_id": "rink-arena-2026w49",
+  "temperature": 1.25,
+  "ood_energy_threshold": 5.5,
+  "ood_znorm_threshold": 4.8,
+  "curl_bucket_weights": {
+    "swing_fast": 0.35,
+    "balanced_med": 0.30,
+    "straight_fast": 0.20,
+    "heavy_drag": 0.15
+  },
+  "sliding_window_size": 3,
+  "max_consecutive_same_curl": 1,
+  "scrape_buffer_seconds": 900,
+  "fresh_pebble_max_age_min": 90.0,
+  "fresh_pebble_bonus": 0.45,
+  "near_scrape_penalty": 0.65,
+  "feature_weights": {
+    "ice_surface_c": -0.25,
+    "humidity_pct": -0.35,
+    "hog_to_hog_sec": 0.60,
+    "curl_feet": 0.30,
+    "frost_index": -0.75,
+    "pebble_age_min": -0.20
+  },
+  "baseline_telemetry": [
+    {"ice_surface_c": -5.4, "humidity_pct": 44.0, "hog_to_hog_sec": 15.1, "curl_feet": 4.2, "frost_index": 0.12, "pebble_age_min": 35.0},
+    {"ice_surface_c": -5.1, "humidity_pct": 46.5, "hog_to_hog_sec": 14.8, "curl_feet": 3.8, "frost_index": 0.18, "pebble_age_min": 50.0},
+    {"ice_surface_c": -4.8, "humidity_pct": 49.0, "hog_to_hog_sec": 14.5, "curl_feet": 3.2, "frost_index": 0.24, "pebble_age_min": 75.0},
+    {"ice_surface_c": -5.6, "humidity_pct": 42.5, "hog_to_hog_sec": 15.4, "curl_feet": 4.6, "frost_index": 0.08, "pebble_age_min": 20.0},
+    {"ice_surface_c": -4.5, "humidity_pct": 52.0, "hog_to_hog_sec": 14.1, "curl_feet": 2.9, "frost_index": 0.32, "pebble_age_min": 110.0},
+    {"ice_surface_c": -5.3, "humidity_pct": 45.0, "hog_to_hog_sec": 15.0, "curl_feet": 3.5, "frost_index": 0.15, "pebble_age_min": 42.0}
+  ]
+}
