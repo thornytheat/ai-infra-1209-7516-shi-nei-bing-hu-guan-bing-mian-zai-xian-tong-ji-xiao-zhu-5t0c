@@ -65,41 +65,64 @@ class CurlingRankLedger:
         rows = list(entries) if entries is not None else self.store.read_ledger_entries()
         expected_prev = GENESIS_HASH
         for idx, row in enumerate(rows):
-            seq = int(row["seq"])
-            if seq != idx + 1:
-                return ChainVerificationReport(
-                    intact=False,
-                    total_entries=len(rows),
-                    broken_seq=seq,
-                    reason=f"Sequence gap or reorder at index {idx}: expected {idx + 1}, got {seq}",
-                )
-            if str(row["prev_hash"]) != expected_prev:
-                return ChainVerificationReport(
-                    intact=False,
-                    total_entries=len(rows),
-                    broken_seq=seq,
-                    reason=f"prev_hash mismatch at seq={seq}",
-                )
-            expected_hash = self.compute_entry_hash(
-                seq=seq,
-                request_id=str(row["request_id"]),
-                config_hash=str(row["config_hash"]),
-                prev_hash=str(row["prev_hash"]),
-                slate=row["slate"],
-                excluded=row["excluded"],
-                diagnostics=row["diagnostics"],
-                created_utc=str(row["created_utc"]),
-            )
-            if str(row["entry_hash"]) != expected_hash:
-                return ChainVerificationReport(
-                    intact=False,
-                    total_entries=len(rows),
-                    broken_seq=seq,
-                    reason=f"entry_hash mismatch at seq={seq}",
-                )
-            expected_prev = expected_hash
+            broken = self._verify_row(idx, row, expected_prev)
+            if broken is not None:
+                return broken
+            expected_prev = str(row["entry_hash"])
 
         return ChainVerificationReport(intact=True, total_entries=len(rows))
+
+    def verify_chain_streaming(self, batch_size: int = 256) -> ChainVerificationReport:
+        """Verify the chain while streaming rows; peak memory stays O(batch + row size)."""
+        expected_prev = GENESIS_HASH
+        total = 0
+        for idx, row in enumerate(self.store.iter_ledger_entries(batch_size=batch_size)):
+            total += 1
+            broken = self._verify_row(idx, row, expected_prev)
+            if broken is not None:
+                return broken
+            expected_prev = str(row["entry_hash"])
+        return ChainVerificationReport(intact=True, total_entries=total)
+
+    def _verify_row(
+        self,
+        idx: int,
+        row: dict[str, Any],
+        expected_prev: str,
+    ) -> ChainVerificationReport | None:
+        seq = int(row["seq"])
+        if seq != idx + 1:
+            return ChainVerificationReport(
+                intact=False,
+                total_entries=idx + 1,
+                broken_seq=seq,
+                reason=f"Sequence gap or reorder at index {idx}: expected {idx + 1}, got {seq}",
+            )
+        if str(row["prev_hash"]) != expected_prev:
+            return ChainVerificationReport(
+                intact=False,
+                total_entries=idx + 1,
+                broken_seq=seq,
+                reason=f"prev_hash mismatch at seq={seq}",
+            )
+        expected_hash = self.compute_entry_hash(
+            seq=seq,
+            request_id=str(row["request_id"]),
+            config_hash=str(row["config_hash"]),
+            prev_hash=str(row["prev_hash"]),
+            slate=row["slate"],
+            excluded=row["excluded"],
+            diagnostics=row["diagnostics"],
+            created_utc=str(row["created_utc"]),
+        )
+        if str(row["entry_hash"]) != expected_hash:
+            return ChainVerificationReport(
+                intact=False,
+                total_entries=idx + 1,
+                broken_seq=seq,
+                reason=f"entry_hash mismatch at seq={seq}",
+            )
+        return None
 
     def get_summary(self, config_hash: str | None = None) -> LedgerSummary:
         target_hash = config_hash or self.active_config_hash

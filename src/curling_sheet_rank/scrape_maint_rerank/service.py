@@ -48,8 +48,13 @@ def detect_window_overlaps(windows: Sequence[ScrapeWindow]) -> list[WindowOverla
 class ScrapeMaintenanceReranker:
     """Excludes sheets intersecting UTC half-open [start, end) scrape windows and reranks."""
 
-    def __init__(self, policy: RerankPolicyConfig | None = None) -> None:
+    def __init__(
+        self,
+        policy: RerankPolicyConfig | None = None,
+        cache_enabled: bool = True,
+    ) -> None:
         self.policy = policy or RerankPolicyConfig()
+        self.cache_enabled = cache_enabled
         self._cache: dict[tuple[str, str], RerankOutcome] = {}
         self.cache_hits = 0
         self.cache_misses = 0
@@ -86,20 +91,39 @@ class ScrapeMaintenanceReranker:
 
         digest = self._input_digest(candidates, session_start_utc, session_end_utc, prefer_fresh_pebble)
         cache_key = (self.policy.config_hash, digest)
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            self.cache_hits += 1
-            return RerankOutcome(
-                config_hash=cached.config_hash,
-                session_start_utc=cached.session_start_utc,
-                session_end_utc=cached.session_end_utc,
-                cache_hit=True,
-                kept_sheets=cached.kept_sheets,
-                excluded_sheets=cached.excluded_sheets,
-                window_overlaps=cached.window_overlaps,
-            )
+        if self.cache_enabled:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                self.cache_hits += 1
+                return RerankOutcome(
+                    config_hash=cached.config_hash,
+                    session_start_utc=cached.session_start_utc,
+                    session_end_utc=cached.session_end_utc,
+                    cache_hit=True,
+                    kept_sheets=cached.kept_sheets,
+                    excluded_sheets=cached.excluded_sheets,
+                    window_overlaps=cached.window_overlaps,
+                )
 
         self.cache_misses += 1
+        outcome = self._build_outcome(
+            candidates,
+            session_start_utc=session_start_utc,
+            session_end_utc=session_end_utc,
+            prefer_fresh_pebble=prefer_fresh_pebble,
+        )
+        if self.cache_enabled:
+            self._cache[cache_key] = outcome
+        return outcome
+
+    def _build_outcome(
+        self,
+        candidates: Sequence[RerankCandidate],
+        *,
+        session_start_utc: int,
+        session_end_utc: int,
+        prefer_fresh_pebble: bool,
+    ) -> RerankOutcome:
         all_windows = [w for cand in candidates for w in cand.scrape_windows]
         overlaps = tuple(detect_window_overlaps(all_windows))
 
@@ -144,7 +168,7 @@ class ScrapeMaintenanceReranker:
             for idx, (cand, fresh_bonus, near_penalty, final_score, near_warn) in enumerate(kept_raw)
         )
 
-        outcome = RerankOutcome(
+        return RerankOutcome(
             config_hash=self.policy.config_hash,
             session_start_utc=session_start_utc,
             session_end_utc=session_end_utc,
@@ -153,8 +177,6 @@ class ScrapeMaintenanceReranker:
             excluded_sheets=tuple(excluded),
             window_overlaps=overlaps,
         )
-        self._cache[cache_key] = outcome
-        return outcome
 
     @staticmethod
     def _find_blocking_window(

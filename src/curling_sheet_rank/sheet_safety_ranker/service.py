@@ -79,8 +79,13 @@ def compute_ece(probs: Sequence[float], labels: Sequence[int], num_bins: int = 1
 class SheetSafetyRanker:
     """Scores candidate curling sheets with batch invariance, calibration, OOD rejection, and cache."""
 
-    def __init__(self, policy: RankerPolicyConfig | None = None) -> None:
+    def __init__(
+        self,
+        policy: RankerPolicyConfig | None = None,
+        cache_enabled: bool = True,
+    ) -> None:
         self.policy = policy or RankerPolicyConfig()
+        self.cache_enabled = cache_enabled
         self._cache: dict[tuple[str, str], BatchRankResult] = {}
         self.cache_hits = 0
         self.cache_misses = 0
@@ -112,28 +117,37 @@ class SheetSafetyRanker:
         valid_packets = [p for p in packets if p.valid]
         digest = self._request_digest(request_id, valid_packets)
         cache_key = (self.policy.config_hash, digest)
-        cached = self._cache.get(cache_key)
-        if cached is not None:
-            self.cache_hits += 1
-            return BatchRankResult(
-                request_id=cached.request_id,
-                config_hash=cached.config_hash,
-                ranked_entries=cached.ranked_entries,
-                ood_rejected_entries=cached.ood_rejected_entries,
-                cache_hit=True,
-            )
+        if self.cache_enabled:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                self.cache_hits += 1
+                return BatchRankResult(
+                    request_id=cached.request_id,
+                    config_hash=cached.config_hash,
+                    ranked_entries=cached.ranked_entries,
+                    ood_rejected_entries=cached.ood_rejected_entries,
+                    cache_hit=True,
+                )
 
         self.cache_misses += 1
+        result = self._build_rank_result(request_id, valid_packets)
+        if self.cache_enabled:
+            self._cache[cache_key] = result
+        return result
+
+    def _build_rank_result(
+        self,
+        request_id: str,
+        valid_packets: Sequence[CandidateScorePacket],
+    ) -> BatchRankResult:
         if not valid_packets:
-            empty_res = BatchRankResult(
+            return BatchRankResult(
                 request_id=request_id,
                 config_hash=self.policy.config_hash,
                 ranked_entries=(),
                 ood_rejected_entries=(),
                 cache_hit=False,
             )
-            self._cache[cache_key] = empty_res
-            return empty_res
 
         raw_logits: list[float] = []
         energies: list[float] = []
@@ -179,15 +193,13 @@ class SheetSafetyRanker:
         accepted.sort(key=lambda item: (-item.calibrated_prob, -item.raw_logit, item.sheet_id))
         rejected.sort(key=lambda item: (-item.z_l2_norm, item.sheet_id))
 
-        result = BatchRankResult(
+        return BatchRankResult(
             request_id=request_id,
             config_hash=self.policy.config_hash,
             ranked_entries=tuple(accepted),
             ood_rejected_entries=tuple(rejected),
             cache_hit=False,
         )
-        self._cache[cache_key] = result
-        return result
 
     def score_batch(
         self,

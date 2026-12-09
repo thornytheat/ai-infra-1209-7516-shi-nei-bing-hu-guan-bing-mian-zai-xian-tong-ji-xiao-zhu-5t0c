@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,26 @@ def _repo_root() -> Path:
 DEFAULT_POLICY_FILE = _repo_root() / "configs" / "rink_policy.json"
 DEFAULT_SEED_FILE = _repo_root() / "configs" / "ice_sheets_seed.json"
 DEFAULT_SAMPLE_DIR = _repo_root() / "sample_data"
+
+
+@dataclass(frozen=True)
+class RankingComponents:
+    """The five per-order pipeline stages bound to one immutable policy pin."""
+
+    preparer: SkipContextPreparer
+    normalizer: PebbleWelfordNormalizer
+    ranker: SheetSafetyRanker
+    mixer: CurlDiversityMixer
+    reranker: ScrapeMaintenanceReranker
+
+
+@dataclass
+class PipelineExecution:
+    """Public rank payload plus per-sheet hard-gate verdicts for pending-roster adjudication."""
+
+    payload: dict[str, Any]
+    gate_failures: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    context: SkipBookingContext | None = None
 
 
 class CurlingSheetOrchestrator:
@@ -130,6 +151,67 @@ class CurlingSheetOrchestrator:
                 stats_snap = self.normalizer.fit(sheets)
                 self.store.save_baseline("default_ice_telemetry", config_hash, stats_snap.to_dict())
 
+    def build_pinned_components(
+        self,
+        pin: Any,
+        *,
+        cache_enabled: bool = False,
+    ) -> RankingComponents:
+        """Build an isolated stage bundle configured for one immutable policy pin.
+
+        The bundle owns fresh ranker/mixer/reranker/normalizer instances so that a
+        concurrent policy publish/rollback broadcast on the shared orchestrator
+        components cannot mutate an in-flight pinned computation.
+        """
+        payload = dict(getattr(pin, "payload", {}) or {})
+        config_hash = str(getattr(pin, "config_hash", "default"))
+
+        ranker = SheetSafetyRanker(
+            RankerPolicyConfig(
+                config_hash=config_hash,
+                temperature=float(payload.get("temperature", 1.25)),
+                ood_energy_threshold=float(payload.get("ood_energy_threshold", 5.5)),
+                ood_znorm_threshold=float(payload.get("ood_znorm_threshold", 4.8)),
+                feature_weights=dict(payload.get("feature_weights", {})),
+            ),
+            cache_enabled=cache_enabled,
+        )
+        mixer = CurlDiversityMixer(
+            DiversityMixConfig(
+                bucket_weights=dict(payload.get("curl_bucket_weights", {"balanced_med": 1.0})),
+                sliding_window_size=int(payload.get("sliding_window_size", 3)),
+                max_in_window=int(payload.get("max_consecutive_same_curl", 1)),
+            )
+        )
+        reranker = ScrapeMaintenanceReranker(
+            RerankPolicyConfig(
+                config_hash=config_hash,
+                scrape_buffer_seconds=int(payload.get("scrape_buffer_seconds", 900)),
+                fresh_pebble_max_age_min=float(payload.get("fresh_pebble_max_age_min", 90.0)),
+                fresh_pebble_bonus=float(payload.get("fresh_pebble_bonus", 0.45)),
+                near_scrape_penalty=float(payload.get("near_scrape_penalty", 0.65)),
+            ),
+            cache_enabled=cache_enabled,
+        )
+
+        normalizer = PebbleWelfordNormalizer()
+        baseline_rows = payload.get("baseline_telemetry")
+        if isinstance(baseline_rows, list) and baseline_rows:
+            normalizer.fit(baseline_rows)
+        else:
+            seed = self._load_json(self.seed_path)
+            sheets = seed.get("sheets", [])
+            if sheets:
+                normalizer.fit(sheets)
+
+        return RankingComponents(
+            preparer=self.preparer,
+            normalizer=normalizer,
+            ranker=ranker,
+            mixer=mixer,
+            reranker=reranker,
+        )
+
     def rank_sheets(
         self,
         raw_request: dict[str, Any],
@@ -139,12 +221,72 @@ class CurlingSheetOrchestrator:
         self._sync_active_policy_and_baseline()
         active_policy = self.vault.get_active_policy()
         config_hash = active_policy.config_hash if active_policy else "default"
+        policy_version = active_policy.version if active_policy else 0
 
-        prep_outcome = self.preparer.prepare(raw_request, raw_sheets)
+        components = RankingComponents(
+            preparer=self.preparer,
+            normalizer=self.normalizer,
+            ranker=self.ranker,
+            mixer=self.mixer,
+            reranker=self.reranker,
+        )
+        execution = self._execute_pipeline(
+            raw_request,
+            raw_sheets,
+            components,
+            policy_version=policy_version,
+            config_hash=config_hash,
+        )
+        result = execution.payload
+
+        if persist_ledger:
+            ledger_entry = self.ledger.record_ranking(
+                request_id=result["request"]["request_id"],
+                config_hash=config_hash,
+                slate=result["slate"],
+                excluded=result["excluded"],
+                diagnostics=result["diagnostics"],
+            )
+            result["ledger_entry_hash"] = ledger_entry["entry_hash"]
+        return result
+
+    def _execute_pipeline(
+        self,
+        raw_request: dict[str, Any],
+        raw_sheets: list[dict[str, Any]],
+        components: RankingComponents,
+        *,
+        policy_version: int,
+        config_hash: str,
+    ) -> PipelineExecution:
+        """Run the deterministic per-order ranking pipeline under an explicit version pin.
+
+        This is the single code path shared by the interactive ``rank_sheets`` entry,
+        chunked replay equivalence checks, idempotent dispatch, and pending-roster
+        adjudication. Chunking only reassembles the complete candidate set before the
+        call; it never changes scoring or quota semantics.
+        """
+        preparer = components.preparer
+        normalizer = components.normalizer
+        ranker = components.ranker
+        mixer = components.mixer
+        reranker = components.reranker
+
+        prep_outcome = preparer.prepare(raw_request, raw_sheets)
         ctx = prep_outcome.context
 
+        gate_failures: dict[str, list[dict[str, Any]]] = {}
+
+        def _record_gate(sheet_id: str, stage: str, reason_code: str, detail: Any) -> None:
+            gate_failures.setdefault(str(sheet_id), []).append(
+                {"stage": stage, "reason_code": reason_code, "detail": detail}
+            )
+
+        for q in prep_outcome.quarantined_sheets:
+            _record_gate(q.record_id, "prep", q.reason_code, q.detail)
+
         feature_rows = [sheet.feature_map() for sheet in prep_outcome.valid_sheets]
-        norm_rows = self.normalizer.transform_batch(feature_rows) if feature_rows else []
+        norm_rows = normalizer.transform_batch(feature_rows) if feature_rows else []
 
         packets: list[CandidateScorePacket] = []
         sheet_by_id: dict[str, SheetCandidateSpec] = {}
@@ -166,7 +308,7 @@ class CurlingSheetOrchestrator:
                 )
             )
 
-        rank_result = self.ranker.score_single_request(ctx.request_id, packets)
+        rank_result = ranker.score_single_request(ctx.request_id, packets)
 
         rerank_candidates: list[RerankCandidate] = []
         malformed_windows: list[PrepDiagnostic] = []
@@ -194,13 +336,27 @@ class CurlingSheetOrchestrator:
                 )
             )
 
+        for ood in rank_result.ood_rejected_entries:
+            _record_gate(
+                ood.sheet_id,
+                "safety_ranker",
+                ood.ood_reason or "OOD_REJECTED",
+                {
+                    "z_l2_norm": round(ood.z_l2_norm, 4),
+                    "helmholtz_energy": round(ood.helmholtz_energy, 4),
+                },
+            )
+
         prefer_fresh = ctx.pebble_preference != PebblePreference.BROKEN_IN
-        rerank_outcome = self.reranker.rerank(
+        rerank_outcome = reranker.rerank(
             candidates=rerank_candidates,
             session_start_utc=ctx.session_start_utc,
             session_end_utc=ctx.session_end_utc,
             prefer_fresh_pebble=prefer_fresh,
         )
+
+        for ex in rerank_outcome.excluded_sheets:
+            _record_gate(ex.sheet_id, "scrape_maint_rerank", ex.reason_code, ex.to_dict())
 
         reranked_by_id = {rec.sheet_id: rec for rec in rerank_outcome.kept_sheets}
         mix_inputs = [
@@ -214,7 +370,7 @@ class CurlingSheetOrchestrator:
             )
             for rec in rerank_outcome.kept_sheets
         ]
-        mix_outcome = self.mixer.mix(mix_inputs, target_slots=ctx.target_slots)
+        mix_outcome = mixer.mix(mix_inputs, target_slots=ctx.target_slots)
 
         final_slate: list[dict[str, Any]] = []
         for slate_item in mix_outcome.slate:
@@ -255,7 +411,7 @@ class CurlingSheetOrchestrator:
             excluded_all.append(item)
 
         diagnostics = {
-            "policy_version": active_policy.version if active_policy else 0,
+            "policy_version": policy_version,
             "config_hash": config_hash,
             "degraded_storage": self.store.degraded_storage,
             "fallback_reason": self.store.fallback_reason,
@@ -267,26 +423,17 @@ class CurlingSheetOrchestrator:
             "reranker_cache_hit": rerank_outcome.cache_hit,
         }
 
-        ledger_entry = None
-        if persist_ledger:
-            ledger_entry = self.ledger.record_ranking(
-                request_id=ctx.request_id,
-                config_hash=config_hash,
-                slate=final_slate,
-                excluded=excluded_all,
-                diagnostics=diagnostics,
-            )
-
-        return {
+        result = {
             "request": ctx.to_dict(),
-            "policy_version": active_policy.version if active_policy else 0,
+            "policy_version": policy_version,
             "config_hash": config_hash,
             "slate": final_slate,
             "excluded": excluded_all,
             "quota_allocations": [a.to_dict() for a in mix_outcome.allocations],
             "diagnostics": diagnostics,
-            "ledger_entry_hash": ledger_entry["entry_hash"] if ledger_entry else None,
+            "ledger_entry_hash": None,
         }
+        return PipelineExecution(payload=result, gate_failures=gate_failures, context=ctx)
 
     def run_demo(self) -> dict[str, Any]:
         seed = self._load_json(self.seed_path)
@@ -323,6 +470,98 @@ class CurlingSheetOrchestrator:
         queries = data.get("queries", [])
         report = self.eval_suite.evaluate_dataset(queries, cutoff_k=cutoff_k)
         return report.to_dict()
+
+    # ------------------------------------------------------------- batch facade
+    def batch_coordinator(self) -> Any:
+        """Return a process-shared BatchDispatchCoordinator for this orchestrator."""
+        coordinator = getattr(self, "_batch_coordinator", None)
+        if coordinator is None:
+            from .batch_dispatch import BatchDispatchCoordinator
+
+            coordinator = BatchDispatchCoordinator(self)
+            self._batch_coordinator = coordinator
+        return coordinator
+
+    def replay_engine(self, *, commit_batch_size: int = 64, output_path: str | Path | None = None) -> Any:
+        """Return a ChunkReplayEngine bound to this orchestrator."""
+        from .batch_dispatch import ChunkReplayEngine
+
+        return ChunkReplayEngine(
+            self,
+            commit_batch_size=commit_batch_size,
+            output_path=output_path,
+            cache_enabled=False,
+        )
+
+    def dispatch_order(
+        self,
+        raw_request: dict[str, Any],
+        raw_sheets: list[dict[str, Any]],
+        *,
+        idempotency_key: str | None = None,
+        persist: bool = True,
+    ) -> dict[str, Any]:
+        """Version-pinned idempotent dispatch; returns the receipt as a JSON-safe dict."""
+        receipt = self.batch_coordinator().dispatch(
+            raw_request,
+            raw_sheets,
+            idempotency_key=idempotency_key,
+            persist=persist,
+        )
+        return receipt.to_dict()
+
+    def replay_orders(self, orders: list[dict[str, Any]], **kwargs: Any) -> dict[str, Any]:
+        return self.replay_engine(**{k: v for k, v in kwargs.items() if k in {"commit_batch_size", "output_path"}}).replay_orders(
+            orders, **{k: v for k, v in kwargs.items() if k not in {"commit_batch_size", "output_path"}}
+        ).to_dict()
+
+    def replay_chunks(self, chunks: list[Any], **kwargs: Any) -> dict[str, Any]:
+        return self.replay_engine(**{k: v for k, v in kwargs.items() if k in {"commit_batch_size", "output_path"}}).replay_chunks(
+            chunks, **{k: v for k, v in kwargs.items() if k not in {"commit_batch_size", "output_path"}}
+        ).to_dict()
+
+    def replay_batch(self, payload: Any, **kwargs: Any) -> dict[str, Any]:
+        """Accept a list of orders, a list of chunks (objects/dicts), or a ``{orders|chunks}`` doc."""
+        from .batch_dispatch.chunking import chunk_from_dict
+        from .batch_dispatch.contracts import ReplayChunk
+
+        if isinstance(payload, dict) and ("orders" in payload or "chunks" in payload):
+            if isinstance(payload.get("chunks"), list):
+                chunks = [
+                    item if isinstance(item, ReplayChunk) else chunk_from_dict(item)
+                    for item in payload["chunks"]
+                ]
+                return self.replay_chunks(chunks, **kwargs)
+            return self.replay_orders(list(payload.get("orders") or []), **kwargs)
+        if isinstance(payload, list):
+            if payload and all(isinstance(item, (dict, ReplayChunk)) and ("slots" in item if isinstance(item, dict) else True) for item in payload):
+                chunks = [
+                    item if isinstance(item, ReplayChunk) else chunk_from_dict(item)
+                    for item in payload
+                ]
+                return self.replay_chunks(chunks, **kwargs)
+            return self.replay_orders(payload, **kwargs)
+        raise ValueError("replay_batch expects an orders list, chunks list, or {orders|chunks} object")
+
+    def plan_pending_roster(
+        self,
+        raw_request: dict[str, Any],
+        raw_sheets: list[dict[str, Any]],
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        return self.batch_coordinator().plan_roster(raw_request, raw_sheets, **kwargs).to_dict()
+
+    def adjudicate_pending_rosters(self, roster_ids: list[str] | None = None, **kwargs: Any) -> list[dict[str, Any]]:
+        return [d.to_dict() for d in self.batch_coordinator().adjudicate(roster_ids, **kwargs)]
+
+    def release_pending_roster(self, roster_id: str, **kwargs: Any) -> dict[str, Any]:
+        return self.batch_coordinator().release_roster(roster_id, **kwargs).to_dict()
+
+    def release_dispatchable_rosters(self, roster_ids: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+        return self.batch_coordinator().release_dispatchable(roster_ids, **kwargs)
+
+    def reconcile_dispatch(self) -> dict[str, Any]:
+        return self.batch_coordinator().reconcile().to_dict()
 
     @staticmethod
     def _compute_preference_bonus(ctx: SkipBookingContext, sheet: SheetCandidateSpec) -> float:

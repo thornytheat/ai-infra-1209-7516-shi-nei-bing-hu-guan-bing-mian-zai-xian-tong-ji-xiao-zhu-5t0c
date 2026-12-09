@@ -52,6 +52,40 @@ def build_arg_parser() -> argparse.ArgumentParser:
     eval_p.add_argument("--input", default=str(DEFAULT_SAMPLE_DIR / "curling_eval_bench.json"))
     eval_p.add_argument("--k", type=int, help="Override cutoff k.")
 
+    run_p = sub.add_parser(
+        "run",
+        help="Chunked batch replay of orders from JSON/JSONL (shuffled chunks + empty slots supported).",
+    )
+    run_p.add_argument("--input", help="Path to JSON/JSONL with {orders|chunks} or a single order; defaults to seed demo.")
+    run_p.add_argument("--chunk-size", type=int, default=0, help="Split each order's sheets into chunks of N (0 = no split).")
+    run_p.add_argument("--shuffle", action="store_true", help="Shuffle chunk order deterministically.")
+    run_p.add_argument("--seed", type=int, default=20261209, help="RNG seed for chunk shuffling / empty-slot placement.")
+    run_p.add_argument("--empty-slots", type=int, default=0, help="Number of explicit empty padding slots to inject.")
+    run_p.add_argument("--empty-per-chunk", type=int, default=0, help="Empty slots appended to every chunk.")
+    run_p.add_argument("--commit-batch-size", type=int, default=64, help="Ledger chain entries per batched transaction.")
+    run_p.add_argument("--output", help="Optional JSONL sink for per-order results.")
+    run_p.add_argument("--no-ledger", action="store_true", help="Compute only; do not append ledger entries.")
+    run_p.add_argument("--check-equivalence", action="store_true", help="Compare every order against a single-run reference.")
+
+    bench_p = sub.add_parser("bench", help="Benchmark 1000-order replay vs per-order run (time + peak memory).")
+    bench_p.add_argument("--orders", type=int, default=1000, help="Number of synthetic orders (default 1000).")
+    bench_p.add_argument("--commit-batch-size", type=int, default=64)
+    bench_p.add_argument("--no-equivalence", action="store_true", help="Skip the chunked equivalence spot check.")
+    bench_p.add_argument("--strict", action="store_true", help="Exit non-zero if the 10%% speed / lower-memory targets miss.")
+
+    fuzz_p = sub.add_parser("fuzz", help="Randomized shuffled-chunk / empty-slot single-run equivalence fuzz.")
+    fuzz_p.add_argument("--rounds", type=int, default=100)
+    fuzz_p.add_argument("--seed-base", type=int, default=20261209)
+
+    fault_p = sub.add_parser(
+        "fault-replay",
+        help="Concurrent same-order retries + policy switch/rollback + pending roster adjudication scenario.",
+    )
+    fault_p.add_argument("--threads", type=int, default=16, help="Concurrent retry threads for one order.")
+    fault_p.add_argument("--concurrent-orders", type=int, default=12, help="Distinct dispatches racing the policy churn.")
+    fault_p.add_argument("--no-churn", action="store_true", help="Skip the policy publish/rollback race phase.")
+    fault_p.add_argument("--no-pending", action="store_true", help="Skip the pending-roster adjudication phase.")
+
     return parser
 
 
@@ -117,6 +151,69 @@ def dispatch_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, Any]
             if args.k is not None:
                 bench["k"] = args.k
             return 0, orch.evaluate_benchmark(bench)
+
+        if args.command == "run":
+            from .batch_dispatch import ChunkReplayEngine
+
+            source_path = args.input or str(DEFAULT_SEED_FILE)
+            engine = ChunkReplayEngine(
+                orch,
+                commit_batch_size=args.commit_batch_size,
+                output_path=args.output,
+                cache_enabled=False,
+            )
+            report = engine.replay_file(
+                source_path,
+                persist=not args.no_ledger,
+                check_equivalence=args.check_equivalence,
+                chunk_size=args.chunk_size,
+                shuffle_chunks=args.shuffle,
+                seed=args.seed,
+                empty_slots=args.empty_slots,
+                verify_chain=True,
+            )
+            payload = report.to_dict()
+            payload["command"] = "run"
+            payload["input"] = source_path
+            return (0 if report.failed_orders == 0 else 1), payload
+
+        if args.command == "bench":
+            from .batch_dispatch import benchmark_throughput
+
+            report = benchmark_throughput(
+                n=args.orders,
+                commit_batch_size=args.commit_batch_size,
+                check_equivalence=not args.no_equivalence,
+            )
+            payload = report.to_dict()
+            payload["command"] = "bench"
+            code = 1 if args.strict and not report.targets_met else 0
+            return code, payload
+
+        if args.command == "fuzz":
+            from .batch_dispatch import run_equivalence_fuzz
+
+            report = run_equivalence_fuzz(
+                rounds=args.rounds,
+                seed_base=args.seed_base,
+                db_path=args.db_path,
+            )
+            payload = report.to_dict()
+            payload["command"] = "fuzz"
+            return (0 if report.passed else 1), payload
+
+        if args.command == "fault-replay":
+            from .batch_dispatch import run_fault_replay
+
+            report = run_fault_replay(
+                db_path=args.db_path,
+                retry_threads=args.threads,
+                concurrent_orders=args.concurrent_orders,
+                run_policy_churn=not args.no_churn,
+                run_pending_scenario=not args.no_pending,
+            )
+            report["command"] = "fault-replay"
+            return (0 if report.get("ok") else 1), report
 
     except (
         SkipCtxValidationError,

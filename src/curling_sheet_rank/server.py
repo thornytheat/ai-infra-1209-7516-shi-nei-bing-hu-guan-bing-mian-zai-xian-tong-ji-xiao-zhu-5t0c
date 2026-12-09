@@ -12,6 +12,7 @@ from urllib.parse import urlparse
 
 from .curl_div_mixer import CurlCandidateItem, QuotaPolicyError
 from .curling_rank_ledger import LedgerError
+from .batch_dispatch import BatchDispatchCoordinator, ChunkReplayEngine
 from .pebble_welford_norm import FeatureNormalizerError
 from .pipeline import CurlingSheetOrchestrator
 from .rink_eval_suite import EvalSuiteError
@@ -36,6 +37,12 @@ ROUTE_CATALOG: list[dict[str, str]] = [
     {"method": "GET", "path": "/api/v1/ledger/entries", "summary": "Read hash-chained ledger entries and integrity"},
     {"method": "POST", "path": "/api/v1/ledger/export", "summary": "Atomically fsync & export ledger JSON"},
     {"method": "POST", "path": "/api/v1/eval/metrics", "summary": "Run offline NDCG/MRR/Recall/ILD evaluation"},
+    {"method": "POST", "path": "/api/v1/dispatch", "summary": "Version-pinned idempotent order dispatch (same key retries commit once)"},
+    {"method": "POST", "path": "/api/v1/replay", "summary": "Chunked shuffled/empty-slot batch replay with single-run equivalence"},
+    {"method": "POST", "path": "/api/v1/dispatch/plan", "summary": "Stage an un-ledgered pending roster under a policy pin"},
+    {"method": "POST", "path": "/api/v1/dispatch/adjudicate", "summary": "Adjudicate pending rosters against the current effective policy"},
+    {"method": "POST", "path": "/api/v1/dispatch/release", "summary": "Release an adjudicated roster to the hash-chained ledger"},
+    {"method": "GET", "path": "/api/v1/dispatch/reconcile", "summary": "Cross-check ledger, idempotency, pending rosters, and policy versions"},
 ]
 
 
@@ -50,6 +57,10 @@ class CurlingRankHttpServer(ThreadingHTTPServer):
     ) -> None:
         self.orchestrator = orchestrator
         self.export_dir = Path(export_dir)
+        # One coordinator per server so same-key concurrent HTTP retries share the
+        # process-local single-flight locks; the SQLite key transaction is the backstop.
+        self.coordinator = BatchDispatchCoordinator(orchestrator)
+        self.replay_engine = ChunkReplayEngine(orchestrator, commit_batch_size=64, cache_enabled=False)
         super().__init__(server_address, RinkHttpHandler)
 
 
@@ -108,6 +119,11 @@ class RinkHttpHandler(BaseHTTPRequestHandler):
                     "entries": entries,
                 },
             )
+            return
+
+        if path == "/api/v1/dispatch/reconcile":
+            report = self.server.coordinator.reconcile()
+            self._send_json(HTTPStatus.OK, report.to_dict())
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown GET path: {path}"})
@@ -259,6 +275,88 @@ class RinkHttpHandler(BaseHTTPRequestHandler):
                     raise EvalSuiteError("Body requires 'queries' list")
                 res = orch.evaluate_benchmark(body)
                 self._send_json(HTTPStatus.OK, res)
+                return
+
+            if path == "/api/v1/dispatch":
+                req = body.get("request")
+                sheets = body.get("sheets")
+                if not isinstance(req, dict) or not isinstance(sheets, list):
+                    raise SkipCtxValidationError(
+                        "MISSING_DISPATCH_FIELDS", "Body requires 'request' object and 'sheets' list"
+                    )
+                receipt = self.server.coordinator.dispatch(
+                    req,
+                    sheets,
+                    idempotency_key=body.get("idempotency_key") or body.get("key"),
+                    persist=not bool(body.get("dry_run", False)),
+                )
+                self._send_json(HTTPStatus.OK, receipt.to_dict())
+                return
+
+            if path == "/api/v1/replay":
+                dry_run = bool(body.get("dry_run", False))
+                keep_results = bool(body.get("keep_results", False))
+                if isinstance(body.get("chunks"), list):
+                    from .batch_dispatch.chunking import chunk_from_dict
+
+                    chunks = [chunk_from_dict(item) for item in body["chunks"] if isinstance(item, dict)]
+                    report = self.server.replay_engine.replay_chunks(
+                        chunks,
+                        persist=not dry_run,
+                        keep_results=keep_results,
+                        verify_chain=True,
+                    )
+                elif isinstance(body.get("orders"), list):
+                    report = self.server.replay_engine.replay_orders(
+                        body["orders"],
+                        persist=not dry_run,
+                        keep_results=keep_results,
+                        verify_chain=bool(body.get("verify_chain", False)),
+                    )
+                else:
+                    raise ValueError("Replay body requires an 'orders' or 'chunks' list")
+                self._send_json(HTTPStatus.OK, report.to_dict())
+                return
+
+            if path == "/api/v1/dispatch/plan":
+                req = body.get("request")
+                sheets = body.get("sheets")
+                if not isinstance(req, dict) or not isinstance(sheets, list):
+                    raise SkipCtxValidationError(
+                        "MISSING_PLAN_FIELDS", "Body requires 'request' object and 'sheets' list"
+                    )
+                pending = self.server.coordinator.plan_roster(
+                    req,
+                    sheets,
+                    roster_id=body.get("roster_id"),
+                    idempotency_key=body.get("idempotency_key") or body.get("key"),
+                )
+                self._send_json(HTTPStatus.OK, pending.to_dict())
+                return
+
+            if path == "/api/v1/dispatch/adjudicate":
+                roster_ids = body.get("roster_ids")
+                if roster_ids is not None and not isinstance(roster_ids, list):
+                    raise ValueError("'roster_ids' must be a list or omitted")
+                decisions = self.server.coordinator.adjudicate(roster_ids)
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"decisions": [decision.to_dict() for decision in decisions]},
+                )
+                return
+
+            if path == "/api/v1/dispatch/release":
+                roster_id = body.get("roster_id")
+                mode = str(body.get("mode", "as_planned"))
+                if body.get("adjudicate_first") or not roster_id:
+                    report = self.server.coordinator.release_dispatchable(
+                        [roster_id] if roster_id else None,
+                        mode=mode,
+                    )
+                    self._send_json(HTTPStatus.OK, report)
+                    return
+                receipt = self.server.coordinator.release_roster(roster_id, mode=mode)
+                self._send_json(HTTPStatus.OK, receipt.to_dict())
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown POST path: {path}"})
